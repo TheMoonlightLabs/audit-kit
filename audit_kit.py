@@ -129,15 +129,93 @@ def scan_repo(root: Path) -> Dict[str, Any]:
     }
 
 
+SARIF_SCHEMA_URI = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json"
+
+SEVERITY_TO_SARIF_LEVEL = {
+    "critical": "error",
+    "high": "error",
+    "medium": "warning",
+    "low": "note",
+}
+
+
+def format_sarif(report: Dict[str, Any]) -> Dict[str, Any]:
+    results: List[Dict[str, Any]] = []
+    rules: Dict[str, Dict[str, Any]] = {}
+
+    for finding in report.get("findings", []):
+        rule_id = str(finding.get("kind") or "unknown")
+        if rule_id not in rules:
+            rules[rule_id] = {
+                "id": rule_id,
+                "shortDescription": {"text": rule_id.replace("_", " ").capitalize()},
+            }
+
+        severity = str(finding.get("severity") or "").lower()
+        level = SEVERITY_TO_SARIF_LEVEL.get(severity, "warning")
+
+        if finding.get("detail"):
+            message_text = str(finding["detail"])
+        elif finding.get("pattern"):
+            match_suffix = f" ({finding['match']})" if finding.get("match") else ""
+            message_text = f"{finding['pattern']}{match_suffix}"
+        else:
+            message_text = rule_id
+
+        uri = str(finding.get("file") or ".").replace("\\", "/")
+        physical_location: Dict[str, Any] = {
+            "artifactLocation": {
+                "uri": uri,
+            }
+        }
+        line = finding.get("line")
+        if isinstance(line, int) and line >= 1:
+            physical_location["region"] = {"startLine": line}
+
+        results.append({
+            "ruleId": rule_id,
+            "level": level,
+            "message": {"text": message_text},
+            "locations": [{"physicalLocation": physical_location}],
+        })
+
+    return {
+        "$schema": SARIF_SCHEMA_URI,
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "audit-kit",
+                        "informationUri": "https://github.com/TheMoonlightLabs/audit-kit",
+                        "rules": list(rules.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Production Readiness & Secret-Leak Auditor")
     parser.add_argument("path", nargs="?", default=".", help="Directory to audit")
-    parser.add_argument("--json", action="store_true", help="Output JSON report")
+    parser.add_argument(
+        "--format",
+        choices=["text", "json", "sarif"],
+        default="text",
+        help="Output format (default: text)",
+    )
+    parser.add_argument("--json", action="store_true", help="Alias for --format json")
     args = parser.parse_args()
 
+    output_format = "json" if args.json and args.format == "text" else args.format
+
     report = scan_repo(Path(args.path).resolve())
-    if args.json:
+    if output_format == "json":
         print(json.dumps(report, indent=2))
+    elif output_format == "sarif":
+        print(json.dumps(format_sarif(report), indent=2))
     else:
         status = "PASS" if report["passed"] else "FAIL"
         print(f"[{status}] Audited {report['files_scanned']} files in {report['root']}")
